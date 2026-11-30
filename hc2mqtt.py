@@ -2,10 +2,11 @@
 # Contact Bosh-Siemens Home Connect devices
 # and connect their messages to the mqtt server
 import json
+import signal
 import ssl
 import sys
 import time
-from threading import Thread
+from threading import Event, Thread
 
 import click
 import click_config_file
@@ -13,11 +14,79 @@ import paho.mqtt.client as mqtt
 
 from HADiscovery import publish_ha_discovery
 from HCDevice import HCDevice
-from HCSocket import HCSocket, now
+from HCSocket import HCSocket
+from utils import clean_international_text, now
+
+SENTINEL = object()
 
 
 def hcprint(*args):
     print(now(), *args, flush=True)
+
+
+def handle_device_message(msg, mydevice, published_state, client, mqtt_topic, name, debug=False):
+    """Process a device message: update state, publish only changed keys to MQTT."""
+    if msg is None or len(msg) == 0:
+        return
+
+    if debug:
+        hcprint(name, msg)
+
+    changed = {}
+    events = {}
+
+    for key in msg.keys():
+        val = msg.get(key, None)
+
+        # Dont persist event to the device state
+        if ".Event." in key:
+            event_type = {"event_type": val}
+            events[key] = event_type
+            continue
+
+        # Don't store None for keys we haven't seen yet.
+        if key not in mydevice.state and val is None:
+            continue
+        mydevice.state[key] = val
+
+        # Diff against what was last published, not what's in state.
+        old_published = published_state.get(key, SENTINEL)
+        if val != old_published:
+            changed[key] = val
+
+    if not changed and not events:
+        return
+
+    if client.is_connected():
+        for key, value in events.items():
+            event_topic_name = key.lower().replace(".", "_")
+            hcprint(
+                name,
+                f"publish to {mqtt_topic}/event/{event_topic_name}",
+            )
+            client.publish(
+                f"{mqtt_topic}/event/{event_topic_name}",
+                json.dumps(value),
+                retain=True,
+            )
+        if changed:
+            if debug:
+                hcprint(name, f"publishing {len(changed)} changed keys: {json.dumps(changed)}")
+            for key, value in changed.items():
+                state_topic_name = key.lower().replace(".", "_")
+                if isinstance(value, dict):
+                    value = json.dumps(value)
+                client.publish(
+                    f"{mqtt_topic}/state/{state_topic_name}",
+                    str(value),
+                    retain=True,
+                )
+                published_state[key] = changed[key]
+    else:
+        hcprint(
+            name,
+            "ERROR Unable to publish update as mqtt is not connected.",
+        )
 
 
 @click.command()
@@ -65,8 +134,8 @@ def hc2mqtt(
             client.publish(f"{mqtt_prefix}LWT", payload="online", qos=0, retain=True)
             # Re-subscribe to all device topics on reconnection
             for device in devices:
-                mqtt_topic = f"{mqtt_prefix}{device['name']}"
-                mqtt_set_topic = f"{mqtt_prefix}{device['name']}/set"
+                cleaned_name = clean_international_text(device["name"])
+                mqtt_set_topic = f"{mqtt_prefix}{cleaned_name}/set"
                 hcprint(device["name"], f"set topic: {mqtt_set_topic}")
                 client.subscribe(mqtt_set_topic)
                 for value in device["features"]:
@@ -75,7 +144,7 @@ def hc2mqtt(
                     if "name" in device["features"][value]:
                         if "BSH.Common.Root.ActiveProgram" == device["features"][value]["name"]:
                             mqtt_active_program_topic = (
-                                f"{mqtt_prefix}{device['name']}/activeProgram"
+                                f"{mqtt_prefix}{cleaned_name}/activeProgram"
                             )
                             hcprint(device["name"], f"program topic: {mqtt_active_program_topic}")
                             client.subscribe(mqtt_active_program_topic)
@@ -83,17 +152,12 @@ def hc2mqtt(
                         # selected via /ro/selectedProgram
                         if "BSH.Common.Root.SelectedProgram" == device["features"][value]["name"]:
                             mqtt_selected_program_topic = (
-                                f"{mqtt_prefix}{device['name']}/selectedProgram"
+                                f"{mqtt_prefix}{cleaned_name}/selectedProgram"
                             )
                             hcprint(
                                 device["name"], f"program topic: {mqtt_selected_program_topic}"
                             )
                             client.subscribe(mqtt_selected_program_topic)
-                if ha_discovery:
-                    time.sleep(15)
-                    publish_ha_discovery(
-                        discovery_file, device, client, mqtt_topic, events_as_sensors
-                    )
         else:
             hcprint(f"ERROR MQTT connection failed: {rc}")
 
@@ -133,9 +197,10 @@ def hc2mqtt(
         except Exception as e:
             print(now(), device_name, "ERROR", e, file=sys.stderr, flush=True)
 
+    masked_password = "***" if mqtt_password else None
     click.echo(
         f"Hello {devices_file=} {mqtt_host=} {mqtt_prefix=} "
-        f"{mqtt_port=} {mqtt_username=} {mqtt_password=} "
+        f"{mqtt_port=} {mqtt_username=} mqtt_password={masked_password!r} "
         f"{mqtt_ssl=} {mqtt_cafile=} {mqtt_certfile=} {mqtt_keyfile=} {mqtt_clientname=}"
         f"{domain_suffix=} {debug=} {ha_discovery=}"
     )
@@ -165,13 +230,33 @@ def hc2mqtt(
     client.on_message = on_message
     client.connect(host=mqtt_host, port=mqtt_port, keepalive=70)
 
+    shutdown = Event()
+
     for device in devices:
-        mqtt_topic = mqtt_prefix + device["name"]
+        mqtt_topic = mqtt_prefix + clean_international_text(device["name"])
         thread = Thread(
-            target=client_connect, args=(client, device, mqtt_topic, domain_suffix, debug)
+            target=client_connect,
+            args=(
+                client,
+                device,
+                mqtt_topic,
+                domain_suffix,
+                debug,
+                shutdown,
+                ha_discovery,
+                discovery_file,
+                events_as_sensors,
+            ),
+            daemon=True,
         )
         thread.start()
 
+    def handle_exit(signum, frame):
+        shutdown.set()
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGTERM, handle_exit)
+    signal.signal(signal.SIGINT, handle_exit)
     client.loop_forever()
 
 
@@ -179,71 +264,35 @@ global dev
 dev = {}
 
 
-def client_connect(client, device, mqtt_topic, domain_suffix, debug):
+def client_connect(
+    client,
+    device,
+    mqtt_topic,
+    domain_suffix,
+    debug,
+    shutdown=None,
+    ha_discovery=False,
+    discovery_file=None,
+    events_as_sensors=False,
+):
     host = device["host"]
     name = device["name"]
     mydevice = None
+    published_state = {}
+    discovery_published = False
 
     def on_message(msg):
+        nonlocal discovery_published
         try:
-            if msg is not None:
-                if len(msg) > 0:
-                    hcprint(name, msg)
-
-                    update = False
-                    events = {}
-                    for key in msg.keys():
-                        val = msg.get(key, None)
-
-                        # Dont persist event to the device state
-                        if ".Event." in key:
-                            event_type = {"event_type": val}
-                            events.update({key: event_type})
-                        else:
-                            if key in mydevice.state:
-                                # Override existing values with None if they have changed
-                                mydevice.state[key] = val
-                                update = True
-                            else:
-                                # Dont store None values until something useful is populated?
-                                if val is None:
-                                    continue
-                                else:
-                                    mydevice.state[key] = val
-                                    update = True
-
-                    if not update and not events:
-                        return
-
-                    if client.is_connected():
-                        for key, value in events.items():
-                            event_topic_name = key.lower().replace(".", "_")
-                            hcprint(
-                                name,
-                                f"publish to {mqtt_topic}/event/{event_topic_name}",
-                            )
-                            client.publish(
-                                f"{mqtt_topic}/event/{event_topic_name}",
-                                json.dumps(value),
-                                retain=True,
-                            )
-                        if update:
-                            hcprint(name, f"updating {json.dumps(mydevice.state)}")
-                            for key, value in mydevice.state.items():
-                                state_topic_name = key.lower().replace(".", "_")
-                                if isinstance(value, dict):
-                                    value = json.dumps(value)
-
-                                client.publish(
-                                    f"{mqtt_topic}/state/{state_topic_name}",
-                                    str(value),
-                                    retain=True,
-                                )
-                    else:
-                        hcprint(
-                            name,
-                            "ERROR Unable to publish update as mqtt is not connected.",
-                        )
+            handle_device_message(msg, mydevice, published_state, client, mqtt_topic, name, debug)
+            # Wait until /ci/info or /iz/info has been processed so discovery
+            # has access to MAC, firmware, etc.
+            device_info_ready = "mac" in mydevice.state or "swVersion" in mydevice.state
+            if ha_discovery and not discovery_published and device_info_ready:
+                publish_ha_discovery(
+                    discovery_file, device, mydevice.state, client, mqtt_topic, events_as_sensors
+                )
+                discovery_published = True
         except Exception as e:
             print(repr(e))
 
@@ -254,20 +303,28 @@ def client_connect(client, device, mqtt_topic, domain_suffix, debug):
         client.publish(f"{mqtt_topic}/LWT", "offline", retain=True)
         hcprint(device["name"], "websocket closed, reconnecting...")
 
-    while True:
-        time.sleep(3)
+    retry_delay = 5
+    while not (shutdown and shutdown.is_set()):
         try:
-            ws = HCSocket(host, device["key"], device.get("iv", None), domain_suffix)
+            ws = HCSocket(host, device["key"], device.get("iv", None), domain_suffix, debug)
             mydevice = HCDevice(ws, device, debug)
-            dev[name] = mydevice
+            published_state.clear()
+            discovery_published = False  # Re-publish discovery on each new connection.
+            dev[clean_international_text(name)] = mydevice
             hcprint(name, f"connecting to {host}")
             mydevice.run_forever(on_message=on_message, on_open=on_open, on_close=on_close)
             hcprint(name, f"not connected {host}")
+            retry_delay = 5
         except Exception as e:
             print(now(), device["name"], "ERROR", e, file=sys.stderr, flush=True)
             client.publish(f"{mqtt_topic}/LWT", "offline", retain=True)
 
-        time.sleep(57)
+        hcprint(name, f"reconnecting in {retry_delay}s")
+        if shutdown:
+            shutdown.wait(retry_delay)
+        else:
+            time.sleep(retry_delay)
+        retry_delay = min(retry_delay * 2, 60)
 
 
 if __name__ == "__main__":
